@@ -212,7 +212,7 @@ function isTitleNormalizationWizardMode(value: unknown): value is TitleNormaliza
   return typeof value === "string" && TITLE_NORMALIZATION_WIZARD_MODES.includes(value as TitleNormalizationWizardMode);
 }
 
-function normalizeBookTitleCleanupOnly(rawTitle: string): string {
+function normalizeBookTitleCleanupOnly(rawTitle: string, options?: { collapseLitrpg?: boolean }): string {
   let title = String(rawTitle || "").trim();
   if (!title) return "";
 
@@ -230,12 +230,16 @@ function normalizeBookTitleCleanupOnly(rawTitle: string): string {
   // Uses a lookahead for the trailing "(Series Name Book #)"/end-of-string
   // boundary instead of consuming it, so it still fires when that suffix
   // follows -- which is the common case for real titles, not the rare one.
-  title = title
-    .replace(
-      /:\s*((?:a|an)\s+)?(?:(?:epic|fantasy|adventures?|novels?|sagas?|apocalyptic|apocalypse|progression(?:\s+fantasy)?)\s+)*litrpg(?:\s+(?:adventures?|novels?|sagas?|apocalyptic|apocalypse|epic|fantasy|progression(?:\s+fantasy)?))*:?(?=\s*(?:\([^)]*\))?\s*$)/i,
-      (_match, article) => (article ? ": A LitRPG" : ": LitRPG")
-    )
-    .trim();
+  // Match-other-titles opts out: that mode should copy the series pattern,
+  // not rewrite a subtitle every book in the series already shares.
+  if (options?.collapseLitrpg !== false) {
+    title = title
+      .replace(
+        /:\s*((?:a|an)\s+)?(?:(?:epic|fantasy|adventures?|novels?|sagas?|apocalyptic|apocalypse|progression(?:\s+fantasy)?)\s+)*litrpg(?:\s+(?:adventures?|novels?|sagas?|apocalyptic|apocalypse|epic|fantasy|progression(?:\s+fantasy)?))*:?(?=\s*(?:\([^)]*\))?\s*$)/i,
+        (_match, article) => (article ? ": A LitRPG" : ": LitRPG")
+      )
+      .trim();
+  }
 
   return title.replace(/\s{2,}/g, " ").trim();
 }
@@ -301,22 +305,161 @@ function normalizeBookTitleNewClean(rawTitle: string, seriesName?: string, bookN
   return `${coreTitle} (${cleanSeriesName} Book ${prettyBookNumber})`.replace(/\s{2,}/g, " ").trim();
 }
 
-function inferSeriesTitlePattern(books: BookRecord[]): "with_suffix" | "title_only" {
-  let withSuffix = 0;
+// Keep in sync with services/title_normalization.py (_infer_series_title_pattern
+// and the match_other_titles branch of _normalize_title_for_mode). The preview
+// is computed here; the server applies the same rules on save.
+const COLON_PAREN_SUFFIX_RE = /:\s*\([^)]*\bbook\s*\d+(?:\.\d+)?[^)]*\)\s*$/i;
+const ANY_PAREN_SUFFIX_RE = /\([^)]*\bbook\s*\d+(?:\.\d+)?[^)]*\)\s*$/i;
+const TRAILING_SERIES_BOOK_SUFFIX_RE = /(?::\s*|\s+)\([^)]*\bbook\s*\d+(?:\.\d+)?[^)]*\)\s*$/i;
+const SERIES_LABEL_RE = /\(\s*([^()]*)\s+book\s+\d+(?:\.\d+)?\s*\)\s*$/i;
+const SUFFIX_NUMBER_RE = /\(\s*[^()]*\bbook\s+(\d+(?:\.\d+)?)\s*\)\s*$/i;
+
+type SeriesTitlePattern = "colon_paren" | "space_paren" | "title_only";
+
+function collapseWhitespace(value: string): string {
+  return String(value || "").replace(/\s+/g, " ").trim();
+}
+
+function seriesLabelFromTitle(title: string): string {
+  const match = String(title || "").match(SERIES_LABEL_RE);
+  return match ? collapseWhitespace(String(match[1] || "")) : "";
+}
+
+function undoubledSeriesLabel(label: string): string {
+  return label.replace(/\s+book$/i, "").trim();
+}
+
+function dominantNumberStyle(books: BookRecord[], pattern: SeriesTitlePattern): "integer" | "decimal" {
+  if (pattern !== "colon_paren" && pattern !== "space_paren") return "integer";
+  let decimal = 0;
+  let integer = 0;
+  for (const book of books || []) {
+    const title = String(book?.title || "").trim();
+    if (pattern === "colon_paren") {
+      if (!COLON_PAREN_SUFFIX_RE.test(title)) continue;
+    } else if (COLON_PAREN_SUFFIX_RE.test(title) || !ANY_PAREN_SUFFIX_RE.test(title)) {
+      continue;
+    }
+    const match = title.match(SUFFIX_NUMBER_RE);
+    if (!match) continue;
+    if (String(match[1] || "").includes(".")) decimal += 1;
+    else integer += 1;
+  }
+  return decimal > integer ? "decimal" : "integer";
+}
+
+function formatMatchedBookNumber(value: number | null, style: "integer" | "decimal"): string {
+  const pretty = formatBookNumberValue(value);
+  if (style === "decimal" && pretty && !pretty.includes(".")) return `${pretty}.0`;
+  return pretty;
+}
+
+function inferSeriesTitlePattern(books: BookRecord[]): SeriesTitlePattern {
+  let colonParen = 0;
+  let spaceParen = 0;
   let titleOnly = 0;
 
   for (const book of books || []) {
     const title = String(book?.title || "").trim();
     if (!title) continue;
 
-    if (/\([^)]*\bbook\s*\d+(?:\.\d+)?[^)]*\)\s*$/i.test(title)) {
-      withSuffix += 1;
+    if (COLON_PAREN_SUFFIX_RE.test(title)) {
+      colonParen += 1;
+    } else if (ANY_PAREN_SUFFIX_RE.test(title)) {
+      spaceParen += 1;
     } else {
       titleOnly += 1;
     }
   }
 
-  return withSuffix >= titleOnly ? "with_suffix" : "title_only";
+  const suffixTotal = colonParen + spaceParen;
+  if (titleOnly > suffixTotal) return "title_only";
+  if (colonParen > spaceParen) return "colon_paren";
+  if (suffixTotal > 0 || titleOnly === 0) return "space_paren";
+  return "title_only";
+}
+
+function dominantSeriesLabel(books: BookRecord[], pattern: SeriesTitlePattern): string {
+  if (pattern !== "colon_paren" && pattern !== "space_paren") return "";
+
+  const counts = new Map<string, number>();
+  for (const book of books || []) {
+    const title = String(book?.title || "").trim();
+    if (pattern === "colon_paren") {
+      if (!COLON_PAREN_SUFFIX_RE.test(title)) continue;
+    } else if (COLON_PAREN_SUFFIX_RE.test(title) || !ANY_PAREN_SUFFIX_RE.test(title)) {
+      continue;
+    }
+    const label = seriesLabelFromTitle(title);
+    if (!label) continue;
+    counts.set(label, (counts.get(label) || 0) + 1);
+  }
+
+  let winner = "";
+  let winnerCount = 0;
+  let total = 0;
+  for (const [label, count] of counts) {
+    total += count;
+    if (count > winnerCount) {
+      winner = label;
+      winnerCount = count;
+    }
+  }
+  // "(The World Book Book 20)" is correct when every title uses it.
+  // "(The Realms Book Book 9)" is a duplicate only when other titles
+  // already say "(The Realms Book 9)".
+  const shorter = undoubledSeriesLabel(winner);
+  const shorterCount = counts.get(shorter) || 0;
+  if (shorter && shorter !== winner && shorterCount >= 2 && shorterCount * 4 >= total) {
+    return shorter;
+  }
+  return winner;
+}
+
+function stripRedundantSeriesParentheses(title: string, seriesLabel: string): string {
+  const target = collapseWhitespace(seriesLabel).toLowerCase();
+  if (!target) return title;
+  return title.replace(/\(([^)]*)\)/g, (match, inner) => {
+    const normalized = collapseWhitespace(String(inner || "")).toLowerCase();
+    return normalized === target ? "" : match;
+  });
+}
+
+function stripUnclosedSeriesTail(title: string, seriesLabel: string): string {
+  const target = collapseWhitespace(seriesLabel).toLowerCase();
+  const openCount = (title.match(/\(/g) || []).length;
+  const closeCount = (title.match(/\)/g) || []).length;
+  if (!target || openCount === closeCount) return title;
+  const idx = title.lastIndexOf("(");
+  const inner = collapseWhitespace(title.slice(idx + 1)).toLowerCase();
+  if (inner.startsWith(target)) return title.slice(0, idx);
+  return title;
+}
+
+function coreTitleForSeriesMatch(rawTitle: string, seriesLabel: string): string {
+  let title = normalizeBookTitleCleanupOnly(rawTitle, { collapseLitrpg: false });
+  if (!title) return "";
+  title = title.replace(/\s+:/g, ":");
+  title = title.replace(TRAILING_SERIES_BOOK_SUFFIX_RE, "");
+  title = stripRedundantSeriesParentheses(title, seriesLabel);
+  title = stripUnclosedSeriesTail(title, seriesLabel);
+  title = collapseWhitespace(title).replace(/^[\s:,-]+|[\s:,-]+$/g, "");
+  title = title.replace(/:\s*:/g, ": ").trim();
+  return title;
+}
+
+function renderMatchedSeriesTitle(
+  core: string,
+  seriesLabel: string,
+  bookNumber: number | null,
+  pattern: SeriesTitlePattern,
+  numberStyle: "integer" | "decimal" = "integer",
+): string {
+  const prettyNumber = formatMatchedBookNumber(bookNumber, numberStyle);
+  if (!core || !seriesLabel || !prettyNumber || pattern === "title_only") return core;
+  const suffix = `(${seriesLabel} Book ${prettyNumber})`;
+  if (pattern === "space_paren") return collapseWhitespace(`${core} ${suffix}`);
+  return collapseWhitespace(`${core}: ${suffix}`);
 }
 
 function delay(ms: number) {
@@ -371,13 +514,33 @@ function normalizeBookTitleForMode(
     return normalizeBookTitleNewClean(raw, seriesName, bookNumber);
   }
 
-  const cleanTitle = normalizeBookTitleCleanUp(raw, seriesName);
   const seriesPattern = inferSeriesTitlePattern(books);
+  const cleaned = normalizeBookTitleCleanUp(raw, seriesName);
+  if (/\bbooks\s+\d+\s*[-–]\s*\d+\b/i.test(raw)) {
+    return raw;
+  }
   if (seriesPattern === "title_only") {
-    return normalizeBookTitleBookNameOnly(cleanTitle);
+    return normalizeBookTitleBookNameOnly(cleaned);
   }
 
-  return normalizeBookTitleNewClean(cleanTitle, seriesName, bookNumber);
+  const label = dominantSeriesLabel(books, seriesPattern) || String(seriesName || "").trim() || seriesLabelFromTitle(raw);
+  const inferredBookNumberMatch = raw.match(/\bbook\s+(\d+(?:\.\d+)?)\b/i);
+  const resolvedBookNumber = Number.isFinite(bookNumber ?? NaN)
+    ? Number(bookNumber)
+    : inferredBookNumberMatch
+      ? Number(inferredBookNumberMatch[1])
+      : null;
+  const core = coreTitleForSeriesMatch(raw, label);
+  if (!core || !label || resolvedBookNumber === null) {
+    return normalizeBookTitleBookNameOnly(cleaned);
+  }
+  return renderMatchedSeriesTitle(
+    core,
+    label,
+    resolvedBookNumber,
+    seriesPattern,
+    dominantNumberStyle(books, seriesPattern),
+  );
 }
 
 function formatBookNumberValue(value: number | null | undefined): string {

@@ -81,7 +81,7 @@ def _extract_book_number_from_title(title: str) -> float | None:
         return None
 
 
-def _normalize_title_cleanup_only(raw_title: str) -> str:
+def _normalize_title_cleanup_only(raw_title: str, *, collapse_litrpg: bool = True) -> str:
     title = str(raw_title or "").strip()
     if not title:
         return ""
@@ -94,7 +94,8 @@ def _normalize_title_cleanup_only(raw_title: str) -> str:
     title = re.sub(r"\s+\)", ")", title)
     title = re.sub(r"\s{2,}", " ", title)
 
-    title = _strip_litrpg_filler_subtitle(title).strip()
+    if collapse_litrpg:
+        title = _strip_litrpg_filler_subtitle(title).strip()
 
     return re.sub(r"\s{2,}", " ", title).strip()
 
@@ -156,20 +157,218 @@ def _normalize_title_new_clean(raw_title: str, series_name: str | None = None, b
     return re.sub(r"\s{2,}", " ", f"{core_title} ({clean_series_name} Book {pretty_number})").strip()
 
 
+# ``Title: (Series Book N)`` — colon immediately before the series parenthesis.
+_COLON_PAREN_SUFFIX_RE = re.compile(
+    r":\s*\([^)]*\bbook\s*\d+(?:\.\d+)?[^)]*\)\s*$",
+    flags=re.IGNORECASE,
+)
+# Any trailing ``(… Book N)``, with or without that colon.
+_ANY_PAREN_SUFFIX_RE = re.compile(
+    r"\([^)]*\bbook\s*\d+(?:\.\d+)?[^)]*\)\s*$",
+    flags=re.IGNORECASE,
+)
+# The suffix plus the separator in front of it, so the book-title stem keeps
+# its own subtitle ("Rexus: Side Quest: (Series Book 3)" -> "Rexus: Side Quest").
+_TRAILING_SERIES_BOOK_SUFFIX_RE = re.compile(
+    r"(?::\s*|\s+)\([^)]*\bbook\s*\d+(?:\.\d+)?[^)]*\)\s*$",
+    flags=re.IGNORECASE,
+)
+_SERIES_LABEL_RE = re.compile(
+    r"\(\s*([^()]*)\s+book\s+\d+(?:\.\d+)?\s*\)\s*$",
+    flags=re.IGNORECASE,
+)
+# Omnibus rows ("Books 13-18") are one entry covering a range. They are not
+# a single "Book N" and should not be rewritten to look like one.
+_BOOK_RANGE_RE = re.compile(r"\bbooks\s+\d+\s*[-–]\s*\d+\b", flags=re.IGNORECASE)
+
+
+def _collapse_ws(value: str) -> str:
+    return re.sub(r"\s+", " ", str(value or "")).strip()
+
+
+def _series_label_from_title(title: str) -> str:
+    match = _SERIES_LABEL_RE.search(title or "")
+    if not match:
+        return ""
+    return _collapse_ws(match.group(1))
+
+
+def _undoubled_series_label(label: str) -> str:
+    return re.sub(r"\s+book$", "", label, flags=re.IGNORECASE).strip()
+
+
+_SUFFIX_NUMBER_RE = re.compile(
+    r"\(\s*[^()]*\bbook\s+(\d+(?:\.\d+)?)\s*\)\s*$",
+    flags=re.IGNORECASE,
+)
+
+
+def _dominant_number_style(books: list["models.Book"], pattern: str) -> str:
+    """``integer`` writes Book 9; ``decimal`` writes Book 9.0.
+
+    Mara Brent's titles say "Book 1", so a downloaded "Book 9.0" follows
+    them. A series that already writes "Book 2.0" on every volume keeps
+    the decimal.
+    """
+    if pattern not in {"colon_paren", "space_paren"}:
+        return "integer"
+
+    decimal = 0
+    integer = 0
+    for book in books or []:
+        title = str(getattr(book, "title", "") or "").strip()
+        if pattern == "colon_paren":
+            if not _COLON_PAREN_SUFFIX_RE.search(title):
+                continue
+        elif _COLON_PAREN_SUFFIX_RE.search(title) or not _ANY_PAREN_SUFFIX_RE.search(title):
+            continue
+        match = _SUFFIX_NUMBER_RE.search(title)
+        if not match:
+            continue
+        if "." in match.group(1):
+            decimal += 1
+        else:
+            integer += 1
+
+    return "decimal" if decimal > integer else "integer"
+
+
+def _format_matched_book_number(value: float | int | None, style: str) -> str:
+    pretty = _format_book_number(value)
+    if style == "decimal" and pretty and "." not in pretty:
+        return f"{pretty}.0"
+    return pretty
+
+
 def _infer_series_title_pattern(books: list["models.Book"]) -> str:
-    with_suffix = 0
+    """Dominant shape used by match_other_titles.
+
+    colon_paren: ``Title: (Series Book N)``
+    space_paren: ``Title (Series Book N)``
+    title_only: no ``(… Book N)`` suffix
+
+    The colon form wins only when it is strictly more common than the space
+    form, so a series that already omits the colon is left alone. A tie
+    between "has a suffix" and "title only" still prefers the suffix.
+    """
+    colon_paren = 0
+    space_paren = 0
     title_only = 0
 
     for book in books or []:
         title = str(getattr(book, "title", "") or "").strip()
         if not title:
             continue
-        if re.search(r"\([^)]*\bbook\s*\d+(?:\.\d+)?[^)]*\)\s*$", title, flags=re.IGNORECASE):
-            with_suffix += 1
+        if _COLON_PAREN_SUFFIX_RE.search(title):
+            colon_paren += 1
+        elif _ANY_PAREN_SUFFIX_RE.search(title):
+            space_paren += 1
         else:
             title_only += 1
 
-    return "with_suffix" if with_suffix >= title_only else "title_only"
+    suffix_total = colon_paren + space_paren
+    if title_only > suffix_total:
+        return "title_only"
+    if colon_paren > space_paren:
+        return "colon_paren"
+    # Suffix present, or no titles at all (legacy with_suffix default).
+    if suffix_total > 0 or title_only == 0:
+        return "space_paren"
+    return "title_only"
+
+
+def _dominant_series_label(books: list["models.Book"], pattern: str) -> str:
+    """Series wording inside the dominant suffix, taken from the titles
+    themselves. The stored series name is sometimes dirtier than the
+    wording the rest of the series already uses ("… Book )" vs "… Files").
+    """
+    if pattern not in {"colon_paren", "space_paren"}:
+        return ""
+
+    counts: dict[str, int] = {}
+    for book in books or []:
+        title = str(getattr(book, "title", "") or "").strip()
+        if pattern == "colon_paren":
+            if not _COLON_PAREN_SUFFIX_RE.search(title):
+                continue
+        elif _COLON_PAREN_SUFFIX_RE.search(title) or not _ANY_PAREN_SUFFIX_RE.search(title):
+            continue
+        label = _series_label_from_title(title)
+        if not label:
+            continue
+        counts[label] = counts.get(label, 0) + 1
+
+    if not counts:
+        return ""
+    winner = max(counts.items(), key=lambda item: item[1])[0]
+    # "(The World Book Book 20)" is correct when every title uses it: the
+    # series name itself ends in Book. "(The Realms Book Book 9)" is a
+    # duplicate only when other titles already say "(The Realms Book 9)".
+    shorter = _undoubled_series_label(winner)
+    shorter_count = counts.get(shorter, 0)
+    total = sum(counts.values())
+    if shorter and shorter != winner and shorter_count >= 2 and shorter_count * 4 >= total:
+        return shorter
+    return winner
+
+
+def _strip_redundant_series_parentheses(title: str, series_label: str) -> str:
+    target = _collapse_ws(series_label).casefold()
+    if not target:
+        return title
+
+    def _replace(match: re.Match) -> str:
+        inner = _collapse_ws(match.group(1)).casefold()
+        if inner == target:
+            return ""
+        return match.group(0)
+
+    return re.sub(r"\(([^)]*)\)", _replace, title)
+
+
+def _strip_unclosed_series_tail(title: str, series_label: str) -> str:
+    """Drop a dangling "(Series Book 4:" left behind when the source title
+    was missing the closing parenthesis on a repeated suffix.
+    """
+    target = _collapse_ws(series_label).casefold()
+    if not target or title.count("(") == title.count(")"):
+        return title
+    idx = title.rfind("(")
+    inner = _collapse_ws(title[idx + 1 :]).casefold()
+    if inner.startswith(target):
+        return title[:idx]
+    return title
+
+
+def _core_title_for_series_match(raw_title: str, series_label: str) -> str:
+    # Spacing only. LitRPG-subtitle collapsing belongs to clean_up; running
+    # it here rewrites a series whose titles already share one pattern.
+    title = _normalize_title_cleanup_only(raw_title, collapse_litrpg=False)
+    if not title:
+        return ""
+    title = re.sub(r"\s+:", ":", title)
+    title = _TRAILING_SERIES_BOOK_SUFFIX_RE.sub("", title)
+    title = _strip_redundant_series_parentheses(title, series_label)
+    title = _strip_unclosed_series_tail(title, series_label)
+    title = _collapse_ws(title).strip(" :,-")
+    title = re.sub(r":\s*:", ": ", title).strip()
+    return title
+
+
+def _render_matched_series_title(
+    core: str,
+    series_label: str,
+    book_number: float | int | None,
+    pattern: str,
+    number_style: str = "integer",
+) -> str:
+    pretty_number = _format_matched_book_number(book_number, number_style)
+    if not core or not series_label or not pretty_number or pattern == "title_only":
+        return core
+    suffix = f"({series_label} Book {pretty_number})"
+    if pattern == "space_paren":
+        return _collapse_ws(f"{core} {suffix}")
+    return _collapse_ws(f"{core}: {suffix}")
 
 
 def _normalize_title_for_mode(
@@ -189,11 +388,28 @@ def _normalize_title_for_mode(
     if mode == "new_clean_title":
         return _normalize_title_new_clean(raw, series_name, book_number)
 
-    clean_title = _normalize_title_clean_up(raw, series_name)
-    series_pattern = _infer_series_title_pattern(books)
-    if series_pattern == "title_only":
-        return _normalize_title_book_name_only(clean_title)
-    return _normalize_title_new_clean(clean_title, series_name, book_number)
+    # match_other_titles, and any unrecognized mode that falls through to it.
+    # Keep the separator the rest of the series actually uses. Rebuilding
+    # through new_clean always drops the colon, which rewrites a series
+    # whose dominant form is "Title: (Series Book N)".
+    pattern = _infer_series_title_pattern(books)
+    cleaned = _normalize_title_clean_up(raw, series_name)
+    if _BOOK_RANGE_RE.search(raw):
+        return raw
+    if pattern == "title_only":
+        return _normalize_title_book_name_only(cleaned)
+
+    label = (
+        _dominant_series_label(books, pattern)
+        or str(series_name or "").strip()
+        or _series_label_from_title(raw)
+    )
+    resolved_number = book_number if book_number is not None else _extract_book_number_from_title(raw)
+    core = _core_title_for_series_match(raw, label)
+    if not core or not label or resolved_number is None:
+        return _normalize_title_book_name_only(cleaned)
+    number_style = _dominant_number_style(books, pattern)
+    return _render_matched_series_title(core, label, resolved_number, pattern, number_style)
 
 
 def _apply_custom_title_pattern(
